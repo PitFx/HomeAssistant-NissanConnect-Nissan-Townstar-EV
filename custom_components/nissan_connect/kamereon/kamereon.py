@@ -8,7 +8,9 @@ import hashlib
 from html.parser import HTMLParser
 import json
 import logging
+import re
 import secrets
+import threading
 from typing import List
 from urllib.parse import parse_qs, urljoin, urlparse
 import requests
@@ -18,6 +20,19 @@ from requests_oauthlib import OAuth2Session
 from .kamereon_const import *
 
 _LOGGER = logging.getLogger(__name__)
+
+# Cockpit API versions to try, in order. Renault-derived gateways (the RVG
+# fitted to the Townstar and the new Micra) only implement v2 and answer v1
+# with "Not supported Feature"; every other car is still served by v1.
+COCKPIT_VERSIONS = ('v1', 'v2')
+
+REQUEST_TIMEOUT = 30
+
+# How many consecutive errored battery-status responses to tolerate from a
+# vehicle that does not advertise BATTERY_STATUS before giving up on the
+# endpoint. Deliberately not 1, so a transient outage does not cost an ICE
+# vehicle its range until Home Assistant restarts.
+BATTERY_STATUS_ERROR_LIMIT = 3
 
 _registry = {
     USERS: {},
@@ -30,6 +45,15 @@ _registry = {
 
 NotificationType = collections.namedtuple('NotificationType', ['key', 'title', 'message', 'category'])
 NotificationCategory = collections.namedtuple('Category', ['key', 'title'])
+
+
+def redact_vin(text, vin):
+    """Shorten every occurrence of vin in text to its last three characters.
+
+    Request errors carry the URL, and every car URL contains the full VIN.
+    Logs get pasted into public issues, so only the tail may appear in them.
+    """
+    return re.sub(re.escape(vin), '***' + vin[-3:], str(text), flags=re.IGNORECASE)
 
 
 class _LoginFormParser(HTMLParser):
@@ -121,6 +145,10 @@ class NissanAuthError(RuntimeError):
     """Raised when Nissan rejects the credentials themselves."""
 
 
+class RefreshInProgressError(RuntimeError):
+    """Raised when a vehicle refresh is already in progress."""
+
+
 class KamereonSession:
 
     tenant = None
@@ -186,7 +214,7 @@ class KamereonSession:
                     'client': self.settings['auth_client'],
                 },
                 allow_redirects=False,
-                timeout=30,
+                timeout=REQUEST_TIMEOUT,
             )
         except requests.RequestException:
             raise RuntimeError("Unable to contact Nissan login") from None
@@ -220,7 +248,7 @@ class KamereonSession:
                     'Referer': response.url,
                 },
                 allow_redirects=False,
-                timeout=30,
+                timeout=REQUEST_TIMEOUT,
             )
         except requests.RequestException:
             raise RuntimeError("Unable to submit Nissan login") from None
@@ -251,7 +279,7 @@ class KamereonSession:
                     raise RuntimeError("Unexpected Nissan login redirect")
                 try:
                     response = self.session.get(
-                        target, allow_redirects=False, timeout=30)
+                        target, allow_redirects=False, timeout=REQUEST_TIMEOUT)
                 except requests.RequestException:
                     raise RuntimeError("Unable to load Nissan login") from None
                 continue
@@ -276,7 +304,7 @@ class KamereonSession:
                     raise RuntimeError("Unexpected Nissan authorization redirect")
                 try:
                     response = self.session.get(
-                        target, allow_redirects=False, timeout=30)
+                        target, allow_redirects=False, timeout=REQUEST_TIMEOUT)
                 except requests.RequestException:
                     raise RuntimeError(
                         "Unable to complete Nissan login") from None
@@ -303,7 +331,7 @@ class KamereonSession:
                 'scope': self.settings['scope'],
             },
             allow_redirects=False,
-            timeout=30,
+            timeout=REQUEST_TIMEOUT,
         )
         return self._parse_token_response(
             response, 'Nissan OneID token', require_id_token=True)
@@ -317,7 +345,7 @@ class KamereonSession:
                 'Content-Type': 'application/vnd.api+json',
             },
             allow_redirects=False,
-            timeout=30,
+            timeout=REQUEST_TIMEOUT,
         )
         return self._parse_token_response(response, 'Kamereon token')
 
@@ -350,7 +378,7 @@ class KamereonSession:
             },
             data=json.dumps({'scope': self.settings['kamereon_scope']}),
             allow_redirects=False,
-            timeout=30,
+            timeout=REQUEST_TIMEOUT,
         )
         self._install_kamereon_token(
             self._parse_token_response(response, 'Kamereon refresh token'))
@@ -380,6 +408,7 @@ class KamereonSession:
             self._exchange_kamereon_token(wso2_token['id_token']))
 
     def request(self, method, url, **kwargs):
+        kwargs.setdefault('timeout', REQUEST_TIMEOUT)
         for attempt in range(2):
             try:
                 response = self.oauth.request(method, url, **kwargs)
@@ -399,6 +428,11 @@ class KamereonSession:
         if self._oauth is None:
             raise RuntimeError('No access token set, you need to log in first.')
         return self._oauth
+
+    def drop_idle_connections(self):
+        """Close the pooled connections, so the next request opens a new one."""
+        if self._oauth is not None:
+            self._oauth.close()
 
     @property
     def user_id(self):
@@ -443,6 +477,11 @@ class Vehicle:
         return _registry[USERS][self.user_id]
 
     def __init__(self, data, user_id):
+        self._refresh_fetch_lock = threading.Lock()
+        self._cockpit_version = None
+        self._battery_status_supported = True
+        self._battery_status_errors = 0
+        
         self.user_id = user_id
         self.vin = data['vin'].upper()
         self.features = []
@@ -527,10 +566,12 @@ class Vehicle:
             try:
                 return self.session.request(
                     method, url, headers=headers, params=params, data=data)
-            except NissanAuthError:
-                raise
-            except Exception as e:
-                _LOGGER.debug(f"Request failed on attempt {attempt + 1} of {max_retries}: {e}")
+            except requests.RequestException as e:
+                # Only transport errors are worth another go. Anything else -
+                # bad credentials, a 401 that survived a fresh login - would
+                # fail the same way again, and each retry costs a full login.
+                _LOGGER.debug("Request failed on attempt %d of %d: %s",
+                              attempt + 1, max_retries, redact_vin(e, self.vin))
                 if attempt == max_retries - 1:  # Exhausted retries
                     raise
                 time.sleep(2 ** attempt)  # Exponential backoff on retry
@@ -541,11 +582,36 @@ class Vehicle:
         return self._request('GET', url, headers=headers, params=params)
 
     def _post(self, url, data=None, headers=None):
-        return self._request('POST', url, headers=headers, data=data)
+        # POSTs act on the car (horn, climate, charging, wake-ups). A timeout
+        # does not mean the command was not delivered, so never resend it.
+        # With a single attempt it must not go out on a pooled connection:
+        # the gateway resets the ones that sat idle since the last fetch, and
+        # the command would fail without having been sent.
+        self.session.drop_idle_connections()
+        return self._request('POST', url, headers=headers, data=data, max_retries=1)
 
     def refresh(self):
-        self.refresh_location()
+        # As in fetch_all, a refused location (privacy mode, or a car without
+        # that service) must not stop the rest of the refresh.
+        try:
+            self.refresh_location()
+        except NissanAuthError:
+            raise
+        except Exception as error:
+            _LOGGER.warning("refresh_location failed for #%s: %s", self.vin[-3:],
+                            redact_vin(error, self.vin))
         self.refresh_battery_status()
+        # Also ask the car to report its climate state. Without
+        # this, a climate session that ends on its own is never picked up and
+        # hvac_status stays "on" (which also keeps polling at once a minute).
+        if Feature.CLIMATE_ON_OFF in self.features:
+            try:
+                self.refresh_hvac_status()
+            except NissanAuthError:
+                raise
+            except Exception as error:
+                _LOGGER.debug("refresh_hvac_status failed for #%s: %s", self.vin[-3:],
+                              redact_vin(error, self.vin))
 
     @property
     def last_updated(self):
@@ -565,21 +631,46 @@ class Vehicle:
         )
 
     def fetch_all(self):
-        try:
-            self.fetch_battery_status()
-        except Exception as e:
-            _LOGGER.debug("fetch_battery_status() failed: %s", e)
+        self.fetch_battery_status()
+        # The battery is the one the integration cannot do without. The rest
+        # is optional: a car with its privacy mode on answers 403 for the
+        # location, and that must not stop the other data from loading.
+        for fetch in (self.fetch_cockpit, self.fetch_location,
+                      self.fetch_hvac_status, self.fetch_lock_status):
+            try:
+                fetch()
+            except NissanAuthError:
+                raise
+            except Exception as error:
+                _LOGGER.warning("%s failed for #%s, keeping the other data: %s",
+                              fetch.__name__, self.vin[-3:],
+                              redact_vin(error, self.vin))
 
-        if self.model_name == "MICRA":
-            return
+    def refresh_fetch(self, check_interval=10, max_attempts=5):
+        """Wake the vehicle and update data repeatedly until new data is fetched or timeout is reached."""
+        if check_interval < 0:
+            raise ValueError('check_interval must not be negative')
+        if max_attempts < 1:
+            raise ValueError('max_attempts must be at least 1')
+
+        if not self._refresh_fetch_lock.acquire(blocking=False):
+            raise RefreshInProgressError(
+                "An update is already in progress for this vehicle"
+            )
 
         try:
-            self.fetch_cockpit()
-        except Exception as e:
-            _LOGGER.debug("fetch_cockpit() not supported: %s", e)
-        self.fetch_location()
-        self.fetch_hvac_status()
-        self.fetch_lock_status()
+            self.fetch_all()
+            previous_last_updated = self.last_updated
+            self.refresh()
+
+            for _ in range(max_attempts):
+                time.sleep(check_interval)
+                self.fetch_all()
+                if self.last_updated != previous_last_updated:
+                    return True
+            return False
+        finally:
+            self._refresh_fetch_lock.release()
 
     def refresh_location(self):
         if Feature.MY_CAR_FINDER not in self.features:
@@ -641,7 +732,8 @@ class Vehicle:
         self.door_status[Door.REAR_LEFT] = LockStatus(lock_data.get('doorStatusRearLeft', LockStatus.CLOSED))
         self.door_status[Door.REAR_RIGHT] = LockStatus(lock_data.get('doorStatusRearRight', LockStatus.CLOSED))
         self.door_status[Door.HATCH] = LockStatus(lock_data.get('hatchStatus', LockStatus.CLOSED))
-        self.lock_status = LockStatus(lock_data.get('lockStatus', LockStatus.LOCKED))
+        lock_status = lock_data.get('lockStatus')
+        self.lock_status = LockStatus(lock_status) if lock_status else None
         self.lock_status_last_updated = datetime.datetime.fromisoformat(lock_data['lastUpdateTime'].replace('Z','+00:00'))
 
     def refresh_hvac_status(self):
@@ -832,7 +924,11 @@ class Vehicle:
         return self.lock_unlock(srp, 'unlock', group)
 
     def fetch_hvac_status(self):
-        if Feature.INTERIOR_TEMP_SETTINGS not in self.features and Feature.TEMPERATURE not in self.features:
+        # The new Micra only lists CLIMATE_ON_OFF, not the two temperature
+        # services, yet its hvac-status endpoint answers.
+        if (Feature.INTERIOR_TEMP_SETTINGS not in self.features
+                and Feature.TEMPERATURE not in self.features
+                and Feature.CLIMATE_ON_OFF not in self.features):
             return
         
         resp = self._get(
@@ -866,14 +962,29 @@ class Vehicle:
             raise ValueError(body['errors'])
         return body
 
+    def _note_battery_status_error(self, errors):
+        """Record an errored battery-status response.
+
+        The endpoint is not EV-only - some ICE vehicles publish their range
+        under it - so we probe rather than trusting the feature list. Stop once
+        it has failed consistently, instead of re-requesting on every update.
+        """
+        self._battery_status_errors += 1
+        if self._battery_status_errors >= BATTERY_STATUS_ERROR_LIMIT:
+            _LOGGER.debug(
+                "Vehicle #%s does not serve battery-status (%s); no longer requesting it",
+                self.vin[-3:], errors)
+            self._battery_status_supported = False
+
     def fetch_battery_status(self):
-        if self.model_name in ("MICRA", "Ariya", "TOWNSTAR"):
+        if not self._battery_status_supported:
+            return
+
+        model = (self.model_name or "").upper()
+        if model in ("MICRA", "ARIYA", "TOWNSTAR"):
             self.fetch_battery_status_ariya()
         else:
-            try:
-                self.fetch_battery_status_leaf()
-            except Exception as e:
-                _LOGGER.debug("fetch_battery_status_leaf() failed: %s", e)
+            self.fetch_battery_status_leaf()
 
     def fetch_battery_status_leaf(self):
         """The battery-status endpoint isn't just for EV's. ICE Nissans publish the range under this!
@@ -883,12 +994,16 @@ class Vehicle:
             headers={'Content-Type': 'application/vnd.api+json'}
         )
         body = resp.json()
-        if 'errors' in body and Feature.BATTERY_STATUS in self.features:
-            raise ValueError(body['errors'])
+        if 'errors' in body:
+            if Feature.BATTERY_STATUS in self.features:
+                raise ValueError(body['errors'])
+            self._note_battery_status_error(body['errors'])
+            return
 
         if not 'data' in body or not 'attributes' in body['data']:
             return
 
+        self._battery_status_errors = 0
         battery_data = body['data']['attributes']
         self.battery_capacity = battery_data.get('batteryCapacity')  # kWh
         self.battery_level = battery_data.get('batteryLevel')  # %
@@ -936,12 +1051,16 @@ class Vehicle:
         )
 
         body = resp.json()
-        if 'errors' in body and Feature.BATTERY_STATUS in self.features:
-            raise ValueError(body['errors'])
+        if 'errors' in body:
+            if Feature.BATTERY_STATUS in self.features:
+                raise ValueError(body['errors'])
+            self._note_battery_status_error(body['errors'])
+            return
 
         if not 'data' in body or not 'attributes' in body['data']:
             return
 
+        self._battery_status_errors = 0
         battery_data = body['data']['attributes']
 
         # Newer Nissan/Renault-derived vehicles may expose state of charge
@@ -1031,10 +1150,10 @@ class Vehicle:
         if period is None:
             period = Period.DAILY
         if start is None and end is None and period == Period.MONTHLY:
-            end = datetime.datetime.utcnow().date()
+            end = datetime.datetime.now(datetime.UTC).date()
             start = end.replace(day=1)
         elif start is None:
-            start = datetime.datetime.utcnow().date()
+            start = datetime.datetime.now(datetime.UTC).date()
         if end is None:
             end = start
         resp = self._get(
@@ -1045,10 +1164,15 @@ class Vehicle:
                 'end': end.isoformat()
             }
         )
+        if not 200 <= resp.status_code < 300:
+            raise ValueError(f"Trip history request failed with HTTP {resp.status_code}")
         body = resp.json()
         if 'errors' in body:
             raise ValueError(body['errors'])
-        return [TripSummary(s, self.vin) for s in body['data']['attributes']['summaries']]
+        summaries = body['data']['attributes']['summaries']
+        if not isinstance(summaries, list):
+            raise ValueError("Trip summaries must be a list")
+        return [TripSummary(s, self.vin) for s in summaries]
 
     def fetch_notifications(
             self,
@@ -1131,15 +1255,66 @@ class Vehicle:
         # TODO
         pass
 
-    def fetch_cockpit(self):
-        resp = self._get(
-            "{}v2/cars/{}/cockpit".format(self.session.settings['car_adapter_base_url'], self.vin)
-        )
-        body = resp.json()
-        if 'errors' in body:
-            raise ValueError(body['errors'])
+    @staticmethod
+    def _cockpit_payload(body):
+        """Return data.attributes if this is a usable cockpit response."""
+        if not isinstance(body, dict) or body.get('errors'):
+            return None
+        data = body.get('data')
+        if isinstance(data, dict) and isinstance(data.get('attributes'), dict):
+            return data['attributes']
+        return None
 
-        cockpit_data = body['data']['attributes']
+    @staticmethod
+    def _version_unavailable(response, body):
+        """True if the response means this API version is not served here.
+
+        Only 404 and 501 qualify. A 403 or a 500 is a real failure and must
+        surface instead of sending us on to try another version.
+        """
+        if response.status_code in (404, 501):
+            return True
+        errors = body.get('errors') if isinstance(body, dict) else None
+        if not isinstance(errors, list):
+            return False
+        return any(
+            str(error.get('code')) in ('404', '501')
+            for error in errors if isinstance(error, dict)
+        )
+
+    def _fetch_cockpit_attributes(self):
+        """Fetch cockpit data, resolving which API version this car serves."""
+        # Try the version we already know works, but keep the others as a
+        # fallback in case the gateway starts serving a different one.
+        candidates = [v for v in COCKPIT_VERSIONS if v != self._cockpit_version]
+        if self._cockpit_version is not None:
+            candidates.insert(0, self._cockpit_version)
+
+        body = None
+        for version in candidates:
+            resp = self._get("{}{}/cars/{}/cockpit".format(
+                self.session.settings['car_adapter_base_url'], version, self.vin))
+            body = resp.json()
+
+            attributes = self._cockpit_payload(body)
+            if attributes is not None:
+                if self._cockpit_version != version:
+                    _LOGGER.debug("Using the %s cockpit endpoint for #%s",
+                                  version, self.vin[-3:])
+                    self._cockpit_version = version
+                return attributes
+
+            # Anything other than "this version is not served here" is a real
+            # error, so stop rather than probing the remaining versions.
+            if not self._version_unavailable(resp, body):
+                break
+
+        if isinstance(body, dict) and body.get('errors'):
+            raise ValueError(body['errors'])
+        raise ValueError(body)
+
+    def fetch_cockpit(self):
+        cockpit_data = self._fetch_cockpit_attributes()
         self.eco_score = cockpit_data.get('ecoScore')
         self.fuel_autonomy = cockpit_data.get('fuelAutonomy')
         self.fuel_consumption = cockpit_data.get('fuelConsumption')
